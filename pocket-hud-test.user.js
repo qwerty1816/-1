@@ -1,130 +1,532 @@
 // ==UserScript==
-// @name         🎛️ Pocket HUD (테스트 전용)
-// @namespace    crack-standalone-meter
-// @version      0.1.15
-// @changelog    저장 기록 캐시 및 손상 기록 격리 (내부 테스트)
-// @description  내 채팅 정보, 한눈에. 방별 턴·크래커 소비량·잔여량, 모델 선택 및 입력창 확대
+// @name         포켓 아카이브 · 턴 이동 테스트
+// @namespace    local.crack.pocket-archive
+// @version      0.1.2
+// @updateURL    https://raw.githubusercontent.com/qwerty1816/-1/main/pocket-archive-test.user.js
+// @downloadURL  https://raw.githubusercontent.com/qwerty1816/-1/main/pocket-archive-test.user.js
+// @description  현재 방에서 대화를 저장하고 이전 로그를 불러와 원래 답변으로 이동합니다. 이 브라우저에만 저장됩니다.
 // @match        https://crack.wrtn.ai/*
+// @match        https://crack.wrtn.com/*
 // @run-at       document-idle
-// @grant        unsafeWindow
+// @grant        none
+// @noframes
 // ==/UserScript==
 (() => {
-'use strict';
-const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-if (W.__standaloneMeter010) return;
-W.__standaloneMeter010 = true;
-const D = document, prefix = 'crack-standalone-meter:v1:', fmt = n => Number(n).toLocaleString('ko-KR');
-const room = () => location.pathname.match(/^\/(?:stories|characters)\/[^/]+\/episodes\/([^/]+)/)?.[1] || null;
-const read = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
-const cookie = k => { try { return decodeURIComponent(D.cookie.split('; ').find(s=>s.startsWith(k+'='))?.slice(k.length+1)||''); } catch { return ''; } };
-let id=null, editor=null, shell=null, bar=null, model=null, session=null, offs=[], turns=null, balance=null, timer=0, refreshTimer=0, controller=null, busy=false, pending=false, storageError=false, modelSignature='', lastBalance=0;
-const style=D.createElement('style'); style.textContent=`
-#csm-bar{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:5px 10px 2px;min-height:25px;box-sizing:border-box;font:inherit;font-size:12px;line-height:1.35;color:var(--text_secondary,inherit);font-variant-numeric:tabular-nums;flex-shrink:0;max-width:100%;}
-#csm-bar .csm-part{white-space:nowrap;display:inline-flex;align-items:center;gap:3px}#csm-bar .csm-sep{opacity:.35}#csm-model{display:inline-flex;align-items:center;gap:3px;border:0;background:transparent;color:inherit;padding:0 2px;min-height:24px;cursor:pointer;font:inherit}#csm-model img,#csm-model svg{width:17px;height:17px;object-fit:contain}#csm-model[hidden]{display:none}#csm-bar svg{width:14px;height:14px;flex:none} [data-csm-native]{position:absolute!important;width:1px!important;height:1px!important;min-width:0!important;min-height:0!important;padding:0!important;overflow:hidden!important;clip-path:inset(50%)!important;opacity:0!important;pointer-events:none!important} [data-csm-editor]{min-height:90px!important;max-height: min(40vh,300px)!important;overflow-y:auto!important;box-sizing:border-box!important;}
-@media(max-width:380px){#csm-bar{font-size:11px;gap:3px;padding-left:7px;padding-right:7px}}
-`; (D.head||D.documentElement).append(style);
-const icon = type => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${type==='clock'?'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>':'<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 8h.1M16 8h.1M12 12h.1M8 16h.1M16 16h.1" stroke-width="3"/>'}</svg>`;
+  'use strict';
+  const hostId = 'pocket-archive-turn-test';
+  if (window !== window.top || document.getElementById(hostId)) return;
+  const G = '[data-message-group-id]';
+  const room = () => location.pathname.match(/\/(?:episodes|chats?|c)\/([^/]+)/)?.[1] || '';
+  const key = id => 'pocket-archive:turns:v1:' + id;
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const clean = s => String(s || '').replace(/[\s\u200B\uFEFF]+/gu,' ').trim();
+  const groupId = g => g.getAttribute('data-message-group-id');
+  const list = () => Array.from(document.querySelectorAll(G)).filter(g =>
+    groupId(g) && !g.closest('aside,[role="dialog"],[aria-hidden="true"]') && !g.parentElement?.closest(G));
+  function scroller(g) {
+    for (let n=g.parentElement; n && n!==document.body; n=n.parentElement) {
+      if (n.clientHeight>40 && /auto|scroll|overlay/.test(getComputedStyle(n).overflowY) &&
+          n.scrollHeight>n.clientHeight+1) return n;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  function bounds(sc) {
+    const v = window.visualViewport;
+    const top = v?.offsetTop || 0, bottom = top + (v?.height || innerHeight);
+    if (sc===document.scrollingElement) return {top,bottom};
+    const r=sc.getBoundingClientRect();
+    return {top:Math.max(top,r.top),bottom:Math.min(bottom,r.bottom)};
+  }
+  function edge(sc,old,offset=0) {
+    const reverse = getComputedStyle(sc).flexDirection==='column-reverse';
+    const span = Math.max(0,sc.scrollHeight-sc.clientHeight);
+    const y = old ? Math.min(span,offset) : span;
+    sc.scrollTop = reverse ? y-span : y;
+  }
+  // Read only the displayed variant. A group ID can describe several rerolls.
+  // React metadata is optional; no store mutations, network hooks or API requests.
+  function metadata(g,md) {
+    const compare = [...g.querySelectorAll('button')].find(b => /답변\s*비교\s*\d+\s*\//.test(b.textContent));
+    const index = compare?.textContent.match(/답변\s*비교\s*(\d+)\s*\//)?.[1] || '';
+    let mid = md.closest('[data-message-id]')?.dataset.messageId || '';
+    let ids, chosen, store, raw, foreign=false;
+    try {
+      for (const node of [md,compare,g]) {
+        if (!node) continue;
+        const k = Object.keys(node).find(s => s.startsWith('__reactFiber$'));
+        let f=node[k], root=f;
+        for(let i=0; root?.return && i<500; i++) root=root.return;
+        if (root?.stateNode?.current && root.stateNode.current!==root) f=f?.alternate;
+        for(let i=0; f && i<180; i++,f=f.return) {
+          const p=f.memoizedProps;
+          if (!p) continue;
+          if (typeof p.content==='string' && 'isUserMessage' in p) raw ??= p.content;
+          if (Array.isArray(p.messageIds)) {
+            ids ??= p.messageIds;
+            if (p.messageIds.includes(p.selectedMessageId)) chosen=p.selectedMessageId;
+          }
+          const v=p.value;
+          if (typeof v?.chatId==='string' && v.chatId && 'selectedMessageId' in v) {
+            if (v.chatId!==room()) foreign=true;
+            chosen ??= v.selectedMessageId;
+          }
+          if (!store && typeof v?.getState==='function' && typeof v.subscribe==='function') {
+            const state=v.getState();
+            if (typeof state?.messages?.get==='function') store=state;
+          }
+        }
+      }
+      if (!ids && store?.messageGroups) {
+        for(const part of store.messageGroups) {
+          if (Array.isArray(part) && part[0]===groupId(g)) { ids=part; break; }
+        }
+      }
+      if (!mid && ids?.length) {
+        const matches=raw==null?[]:ids.filter(id=>store?.messages.get(id)?.content===raw);
+        if (matches.length===1) mid=matches[0];
+        else if (ids.includes(chosen)) mid=chosen;
+        else if (ids.length===1) mid=ids[0];
+      }
+    } catch { /* isolated script context: verify group and rendered text */ }
+    return {mid:typeof mid==='string'?mid:'',index,foreign};
+  }
+  function readGroup(g) {
+    if (!g?.isConnected || g.querySelector('textarea,[contenteditable="true"]')) return null;
+    const nodes = [...g.querySelectorAll('.wrtn-markdown,.markdown-body')].filter(n =>
+      !n.parentElement.closest('.wrtn-markdown,.markdown-body') && !n.closest('[aria-hidden="true"],[hidden]') &&
+      n.getClientRects().length && getComputedStyle(n).visibility!=='hidden');
+    if (!nodes.length) return null;
+    const text = nodes.map(n=>n.innerText.trim()).filter(Boolean).join('\n\n');
+    if (!clean(text)) return null;
+    const meta=metadata(g,nodes[0]);
+    if (meta.foreign) return null;
+    return {gid:groupId(g),mid:meta.mid,index:meta.index,text};
+  }
+  function compareMark(mark,live) {
+    if (!live || live.gid!==mark.gid) return 'unknown';
+    if (live.mid && mark.mid && live.mid!==mark.mid) return 'variant';
+    if (clean(live.text)!==clean(mark.text)) return 'changed';
+    if (live.mid && mark.mid) return 'exact';
+    if (live.index!==mark.index) return 'variant';
+    return 'text';
+  }
+  const host=document.createElement('div');
+  host.id=hostId;
+  host.style.cssText='all:initial;position:fixed;right:8px;top:35%;z-index:2147483646;display:block';
+  const ui=host.attachShadow({mode:'open'});
+  ui.innerHTML=`<style>
+    *{box-sizing:border-box} [hidden]{display:none!important}
+    :host{color-scheme:light} div,button,article,p{font:14px/1.45 system-ui,sans-serif;color:#35284c}
+    button{font-weight:600;cursor:pointer;padding:8px 10px;border:1px solid #c5bad9;background:#f4effc;border-radius:10px;touch-action:manipulation;min-height:40px}
+    #open{background:#5f4787;color:white;font-size:19px;width:42px;height:42px;padding:0;border-radius:50%}
+    #box,#bar{background:#fffdff;padding:12px;border-radius:14px;box-shadow:0 3px 22px #23173840;border:1px solid #c7bcdb}
+    #box{position:fixed;right:8px;top:14%;width:min(335px,95vw);max-height:70vh;max-height:70dvh;overflow:auto;overscroll-behavior:contain}
+    #bar{position:fixed;bottom:calc(14px + env(safe-area-inset-bottom));right:8px;max-width:94vw;display:flex;align-items:center;gap:8px}
+    #bar button{flex:none}.row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+    b{flex:1} p{margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+    article{border-top:1px solid #dad2e6;margin-top:10px;padding-top:8px} small{color:#655573}
+    #lines{display:flex;gap:3px;align-items:center}
+    #lines button{font-size:13px;padding:6px 8px;min-height:34px;flex:1}
+    .sub{display:flex;align-items:center;gap:8px;margin:10px 0}
+    .sub #lines{flex:1}
+    button[aria-pressed=true],.primary{background:#604786;color:white;border-color:#604786}
+    button:disabled{opacity:.5}
+    button.quote{font-size:12px;color:#604786;padding:4px 7px;min-height:33px}
+    .meta{justify-content:space-between}
+    .preview,.original{line-height:1.6}
+    #box:not(.allLines) .preview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:var(--lines);overflow:hidden}
+    #box:not(.allLines) .preview>span{display:none}
+    mark{background:#eee5ff;color:#472971;border-radius:3px}
+    #editor{position:fixed;right:8px;top:10%;width:min(380px,96vw);height:76vh;height:76dvh;
+      background:#fffdff;padding:12px;display:flex;flex-direction:column;gap:9px;
+      border:1px solid #c7bcdb;border-radius:14px;box-shadow:0 3px 22px #23173840;overflow:auto;overscroll-behavior:contain}
+    .options{position:relative;flex:1;min-height:100px;overflow:auto;overscroll-behavior:contain}
+    .options .passage{margin:0 0 10px;line-height:1.8;white-space:pre-line;text-align:left}
+    .options .passage button{display:inline;appearance:none;-webkit-appearance:none;color:inherit;background:transparent;
+      border:0;padding:0;min-height:0;border-radius:3px;font:inherit;text-align:left;overflow-wrap:anywhere;white-space:inherit;
+      -webkit-box-decoration-break:clone;box-decoration-break:clone}
+    .options .passage button[aria-pressed=true]{background:#e1d3ff;color:#412168}
+    .options .passage button:focus-visible{outline:2px solid #8766ba}
+    #lastMove:not([hidden]){display:block;line-height:1.5;padding:6px 0;font-weight:600;color:#594070}
+    .options textarea{box-sizing:border-box;width:100%;height:100%;resize:none;font:16px/1.55 system-ui,sans-serif;
+      padding:8px;color:#35284c;background:white;border:1px solid #c7bcdb;border-radius:8px;-webkit-user-select:text;user-select:text}
+    .feedback{font-size:13px;line-height:1.45;overflow-wrap:anywhere;max-height:4.35em;overflow:auto;flex:none}
+    .primary{flex:1}
+    #pick{background:#604786;color:white}#note{color:#653087;font-weight:600}
+  </style>
+  <button id="open" title="북마크" aria-label="북마크">🔖</button>
+  <div id="box" hidden>
+    <div class="row"><b>북마크 · 현재 방</b><button id="close">닫기</button></div>
+    <div class="row"><button id="pick">답변 선택</button><button id="latest">최신 대화로</button></div>
+    <div class="sub"><small>미리보기</small><div id="lines" role="group" aria-label="미리보기 길이"><button data-count="3">3줄</button><button data-count="5">5줄</button><button data-count="10">10줄</button><button data-count="all">전체</button></div></div>
+    <small id="lastMove" hidden></small>
+    <p id="note" role="status"></p>
+    <small>이 브라우저에만 본문을 저장해요. 사이트 데이터 삭제 시 사라져요.</small>
+    <div id="marks"></div>
+  </div>
+  <div id="editor" hidden role="dialog" aria-label="대표 문장 선택"></div>
+  <div id="bar" hidden><span id="msg" role="status"></span><button id="cancel">취소</button></div>`;
+  document.documentElement.appendChild(host);
+  const $=id=>ui.getElementById(id);
+  let rid=room(), mode='idle', task=null, timer, clearFlash=()=>{};
+  function show(next,message='') {
+    clearTimeout(timer);
+    mode=next;
+    host.style.display=rid?'block':'none';
+    $('open').hidden=next!=='idle';
+    $('box').hidden=next!=='panel';
+    $('editor').hidden=next!=='edit';
+    if (next!=='edit') $('editor').replaceChildren();
+    $('bar').hidden=!['pick','jump','notice'].includes(next);
+    $('msg').textContent=message;
+    $('cancel').textContent=next==='notice'?'닫기':'취소';
+    if(next==='notice') timer=setTimeout(()=>show('idle'),4200);
+  }
+  function sync() {
+    const id=room();
+    if (id===rid) return;
+    rid=id; task=null; clearFlash();
+    $('lastMove').hidden=true; $('lastMove').textContent='';
+    $('marks').replaceChildren(); $('note').textContent='';
+    show('idle');
+  }
+  function load() {
+    const items=JSON.parse(localStorage.getItem(key(rid))||'[]');
+    if (!Array.isArray(items) || !items.every(m=>m?.room===rid && typeof m.text==='string' && m.gid && m.uid)) throw Error();
+    return items;
+  }
+  function persist(items) {
+    if (items.length) localStorage.setItem(key(rid),JSON.stringify(items));
+    else localStorage.removeItem(key(rid));
+  }
+  function action(label,fn) {
+    const b=document.createElement('button');
+    b.textContent=label; b.onclick=fn; return b;
+  }
+  const linesKey='pocket-archive:preview-lines:v1';
+  function applyLines(value) {
+    const length=['3','5','10','all'].includes(value)?value:'5';
+    $('box').style.setProperty('--lines',length==='all'?'unset':length);
+    $('box').classList.toggle('allLines',length==='all');
+    for(const b of $('lines').children) b.setAttribute('aria-pressed',String(b.dataset.count===length));
+  }
+  function readLines() {
+    try { applyLines(localStorage.getItem(linesKey)); } catch { applyLines('5'); }
+  }
+  for(const b of $('lines').children) b.onclick=()=>{
+    const count=b.dataset.count;
+    applyLines(count);
+    try { localStorage.setItem(linesKey,count); }
+    catch { $('note').textContent='이번 화면에만 길이를 적용했어요. 저장 공간을 확인해 주세요.'; }
+  };
+  function quoteRange(mark) {
+    const part=mark.quote;
+    return Array.isArray(part) && part.length===2 && part.every(Number.isInteger) &&
+      part[0]>=0 && part[1]>part[0] && part[1]<=mark.text.length ? part : null;
+  }
+  // Treat the original snapshot as immutable. Store only UTF-16 offsets in it.
+  function renderBody(body,mark,full) {
+    body.className=full?'original':'preview';
+    const range=quoteRange(mark);
+    if(!range) {
+      body.textContent=full?mark.text:mark.text.replace(/\n[ \t]*\n+/g,'\n');
+      return;
+    }
+    const [a,b]=range;
+    const selected=document.createElement('mark');
+    selected.textContent=mark.text.slice(a,b);
+    const before=document.createElement('span'), after=document.createElement('span');
+    before.textContent=mark.text.slice(0,a); after.textContent=mark.text.slice(b);
+    body.replaceChildren(before,selected,after);
+  }
+  // Use line boundaries except inside paired dialogue quotes. Preserve offsets in the snapshot.
+  function passageRanges(text) {
+    const ranges=[];
+    let start=0;
+    const emit=end=>{
+      const part=text.slice(start,end), value=part.trim();
+      if(value) {
+        const a=start+part.indexOf(value);
+        ranges.push([a,a+value.length]);
+      }
+      start=end+1;
+    };
+    for (const m of text.matchAll(/“[^“”]*”|"[^"]*"|「[^「」]*」|『[^『』]*』|\n/gu)) {
+      if(m[0]==='\n') emit(m.index);
+    }
+    emit(text.length);
+    return ranges;
+  }
+  function editQuote(mark,card,trigger) {
+    sync(); if(mark.room!==rid) return;
+    const box=$('box'), oldTop=box.scrollTop;
+    const original=mark.text;
+    let choice=quoteRange(mark), exact=false;
+    show('edit');
+    const root=$('editor'), header=document.createElement('div'), footer=document.createElement('div');
+    const area=document.createElement('div'), hint=document.createElement('small'), feedback=document.createElement('div');
+    const title=document.createElement('b'); title.textContent='대표 문장 선택';
+    header.className=footer.className='row'; area.className='options';
+    feedback.className='feedback'; feedback.setAttribute('role','status');
+    function back(updated=false) {
+      sync(); if(mode!=='edit'||mark.room!==rid) return;
+      show('panel'); box.scrollTop=oldTop;
+      if(updated) {
+        const delta=card.getBoundingClientRect().top-box.getBoundingClientRect().top;
+        if(delta<0 || delta>box.clientHeight-110) box.scrollTop+=delta-12;
+      }
+      trigger.focus({preventScroll:true});
+    }
+    function saveQuote(range) {
+      sync(); if(mode!=='edit'||mark.room!==rid) return;
+      try {
+        const items=load(), current=items.find(x=>x.uid===mark.uid);
+        if(!current || current.text!==original || JSON.stringify(current.quote)!==JSON.stringify(mark.quote)) {
+          panel('다른 창에서 북마크가 바뀌었어요. 다시 확인해 주세요.'); return;
+        }
+        if(range) current.quote=range.slice();
+        else delete current.quote;
+        persist(items);
+        if(range) mark.quote=range.slice();
+        else delete mark.quote;
+        card.refresh(); back(true);
+      } catch { feedback.textContent='저장하지 못했어요. 저장 공간을 확인해 주세요.'; }
+    }
+    const reset=action('지정 해제',()=>saveQuote(null)), save=action('저장',()=>{if(choice) saveQuote(choice);});
+    save.className='primary'; reset.hidden=!choice;
+    function choose(range) {
+      choice=range;
+      save.disabled=!range;
+      feedback.textContent=range?'선택한 부분  ·  '+clean(original.slice(...range)):'목록에 표시할 부분을 골라 주세요.';
+    }
+    function redraw() {
+      area.replaceChildren(); area.scrollTop=0;
+      toggle.textContent=exact?'문단 선택':'직접 선택';
+      if(exact) {
+        hint.textContent='원문에서 원하는 부분을 길게 누르거나 드래그해 선택한 뒤 저장해 주세요.';
+        const raw=document.createElement('textarea');
+        raw.readOnly=true; raw.value=original; raw.setAttribute('aria-label','저장한 원문');
+        area.append(raw);
+        if(choice) raw.setSelectionRange(...choice);
+        function selection() {
+          if (!raw.isConnected || !exact || raw.selectionStart===raw.selectionEnd) return;
+          const selected=raw.value.slice(raw.selectionStart,raw.selectionEnd);
+          const trimmed=selected.trim();
+          if(!trimmed) return;
+          const a=raw.selectionStart+selected.indexOf(trimmed);
+          choose([a,a+trimmed.length]);
+        }
+        for(const name of ['select','selectionchange','keyup','mouseup','touchend','blur']) raw.addEventListener(name,selection);
+        save.onpointerdown=selection;
+      } else {
+        save.onpointerdown=null;
+        hint.textContent='원하는 문단을 누르세요. 이어서 마지막 문단을 누르면 그 사이까지 선택돼요. 같은 문단을 다시 누르면 선택이 풀려요.';
+        const ranges=passageRanges(original), buttons=[];
+        let anchor=-1;
+        function paint() {
+          buttons.forEach((button,i)=>{
+            const [a,b]=ranges[i];
+            button.setAttribute('aria-pressed',String(!!choice && choice[0]<b && choice[1]>a));
+          });
+        }
+        ranges.forEach(([a,b],i)=>{
+          const line=document.createElement('p'); line.className='passage';
+          const button=action(original.slice(a,b),()=>{
+            if(anchor===i || (anchor<0 && choice && choice[0]===a && choice[1]===b)) {
+              anchor=-1; choose(null);
+            } else if(anchor<0) {
+              anchor=i; choose([a,b]);
+            } else {
+              choose([ranges[Math.min(i,anchor)][0],ranges[Math.max(i,anchor)][1]]);
+              anchor=-1;
+            }
+            paint();
+          });
+          buttons.push(button); line.append(button); area.append(line);
+        });
+        paint();
+        const active=buttons.find(b=>b.getAttribute('aria-pressed')==='true');
+        if(active) area.scrollTop=Math.max(0,active.offsetTop-24);
 
-
-const pendingCosts=new Map(), failedRooms=new Set();
-const journalPrefix=prefix+'pending:';
-function journal(r,q){try{sessionStorage.setItem(journalPrefix+r,JSON.stringify([...q]));}catch{failedRooms.add(r);}}
-function recover(r){try{const raw=sessionStorage.getItem(journalPrefix+r);if(!raw)return;const entries=JSON.parse(raw);if(!Array.isArray(entries))return;let q=pendingCosts.get(r)||new Map();for(const e of entries){if(Array.isArray(e)&&typeof e[0]==='string'&&typeof e[1]==='number'&&Number.isFinite(e[1])&&e[1]>=0&&!q.has(e[0]))q.set(...e);}if(q.size){pendingCosts.set(r,q);flushCosts(r);}}catch{failedRooms.add(r);}}
-
-const legacyPrefix=prefix+'legacy:';
-const eventPrefix=prefix+'event:';
-const eventRoom=r=>eventPrefix+encodeURIComponent(r)+':';
-const eventKey=(r,k)=>eventRoom(r)+encodeURIComponent(k);
-function storedCost(r,k){const raw=localStorage.getItem(eventKey(r,k));if(raw!==null){const v=JSON.parse(raw);if(typeof v!=='number'||!Number.isFinite(v)||v<0)throw Error('Invalid event');return v;}return ledger(r,false).events[k];}
-const ledgerCache=new Map();
-function invalidateLedger(r){ledgerCache.delete(r);}
-function ledger(r,includeEvents=true){
- const raw=localStorage.getItem(prefix+r);const x=raw===null?{events:{}}:JSON.parse(raw);
- if(!x||!x.events||typeof x.events!=='object'||Array.isArray(x.events)||Object.values(x.events).some(v=>typeof v!=='number'||!Number.isFinite(v)||v<0))throw Error('Invalid ledger');
- const l={...x,events:Object.assign(Object.create(null),x.events)};
- if(!includeEvents)return l;
- const cached=ledgerCache.get(r);if(cached&&cached.raw===raw)return cached.value;
- const base=eventRoom(r);let damaged=false;
- for(let i=0;i<localStorage.length;i++){const key=localStorage.key(i);if(!key?.startsWith(base))continue;try{const value=JSON.parse(localStorage.getItem(key));if(typeof value!=='number'||!Number.isFinite(value)||value<0)throw Error('Invalid event');l.events[decodeURIComponent(key.slice(base.length))]=value;}catch{damaged=true;}}
- l.damaged=damaged;ledgerCache.delete(r);ledgerCache.set(r,{raw,value:l});while(ledgerCache.size>8)ledgerCache.delete(ledgerCache.keys().next().value);return l;
-}
-function legacyBase(r){const key=legacyPrefix+r;const saved=localStorage.getItem(key);if(saved!==null){const n=Number(saved);return Number.isFinite(n)&&n>=0?n:null;}const old=read('chud_cum_v3_'+r);const n=typeof old?.sum==='number'&&old.sum>0?old.sum:0;localStorage.setItem(key,String(n));return n;}
-const flushing=new Set();
-function flushCosts(r){if(flushing.has(r)||!pendingCosts.get(r)?.size)return;flushing.add(r);const write=()=>{const q=pendingCosts.get(r);if(!q?.size)return;try{ledger(r,false);for(const [k,v] of q){if(storedCost(r,k)!==v){localStorage.setItem(eventKey(r,k),JSON.stringify(v));invalidateLedger(r);}}pendingCosts.delete(r);sessionStorage.removeItem(journalPrefix+r);failedRooms.delete(r);}catch{failedRooms.add(r);}};const finish=()=>{flushing.delete(r);if(id===r)paint();};try{if(W.navigator?.locks?.request){W.navigator.locks.request(prefix+r,write).catch(()=>{failedRooms.add(r);}).finally(finish);}else{write();finish();}}catch{failedRooms.add(r);finish();}}
-function paint(){if(!bar||!id)return;let l,legacy=null;try{l=ledger(id);legacy=legacyBase(id)||null;}catch{failedRooms.add(id);l={events:{}};}const vals=Object.values(l.events);const total=vals.reduce((a,b)=>a+b,0); const cost=l.damaged&&legacy===null&&vals.length?'약 '+fmt(total):legacy!==null?`약 ${fmt(legacy+total)}`:vals.length?fmt(total):'—'; const values=[turns===null?'—턴':fmt(turns)+'턴',cost+(cost==='—'?'':'개'),balance===null?'잔여 —':'잔여 '+fmt(balance)+'개'];bar.querySelectorAll('[data-value]').forEach((e,i)=>{if(e.textContent!==values[i])e.textContent=values[i];});bar.querySelector('[data-cost]').title=l.damaged?'일부 소비 기록 손상: 정상 기록만 표시':failedRooms.has(id)?'저장 실패: 기록이 누락될 수 있음':legacy!==null?'기존 모바일 유틸 기록의 최초 스냅샷 + 새 확프 관측 소비량(과거 중복 가능). 전체 과거 소비량은 아님.':'새 확프에서 관측한 생성 완료 소비량만 표시. 전체 과거 소비량은 아님.';}
-async function get(path,signal){const token=cookie('access_token');if(!token)throw Error('로그인 정보 없음');const headers={authorization:'Bearer '+token,platform:'web','wrtn-locale':'ko-KR'};const wid=cookie('__w_id');if(wid)headers['x-wrtn-id']=wid;const res=await W.fetch('https://crack-api.wrtn.ai'+path,{headers,signal,credentials:'include'});if(!res.ok)throw Error('HTTP '+res.status);return (await res.json()).data;}
-async function refresh(){if(!id||D.hidden)return;if(busy){pending=true;return;}busy=true;const r=id,c=new AbortController();controller=c;const timeout=setTimeout(()=>c.abort(),30000);try{const tasks=[];if(Date.now()-lastBalance>3000)tasks.push(get('/crack-cash/crackers',c.signal).then(d=>{if(id===r&&typeof d?.quantity==='number'){balance=d.quantity;lastBalance=Date.now();}}).catch(()=>{if(id===r)balance=null;}));tasks.push((async()=>{let cursor='',n=0;const seen=new Set(), messages=[];for(let i=0;i<300;i++){const d=await get('/crack-gen/v3/chats/'+encodeURIComponent(r)+'/messages?limit=500'+(cursor?'&cursor='+encodeURIComponent(cursor):''),c.signal);if(!Array.isArray(d?.messages))throw Error('메시지 형식');for(const m of d.messages){if(!m._id||seen.has(m._id))continue;seen.add(m._id);messages.push(m);if(m.role==='user')n++;}if(!d.hasNext){if(id===r){turns=n;const prior=observedIds.get(r);if(prior)for(const m of messages){if(!prior.has(m._id)){if(recordCost(r,m)){if(activeBinding?.room===r)noteReceived(activeBinding,m);}else if(m.role==='assistant')noteAssistant(r,m._id);}}observedIds.delete(r);observedIds.set(r,seen);while(observedIds.size>8)observedIds.delete(observedIds.keys().next().value);}return;}if(!d.nextCursor||d.nextCursor===cursor)throw Error('페이지 누락');cursor=d.nextCursor;}throw Error('페이지 한도');})().catch(()=>{if(id===r)turns=null;}));await Promise.all(tasks);}finally{clearTimeout(timeout);busy=false;paint();if(pending){pending=false;queueRefresh(500);}}}
-function queueRefresh(ms=1200){clearTimeout(refreshTimer);refreshTimer=setTimeout(refresh,ms);}
-const subscriptions=new WeakMap();
-let activeBinding=null;
-function detachSession(){if(activeBinding)activeBinding.active=false;activeBinding=null;session=null;}
-function validCost(r,d){
- if(!d||d.role!=='assistant'||typeof d._id!=='string'||!d._id.trim()||(d.chatId!=null&&d.chatId!==r))return null;
- const raw=d.cashUsage?.total;
- if(typeof raw!=='number'&&(typeof raw!=='string'||!/^\d+(?:\.\d+)?$/.test(raw.trim())))return null;
- const amount=Number(raw);return Number.isFinite(amount)&&amount>=0?amount:null;
-}
-function recordCost(r,d){const amount=validCost(r,d);if(amount===null)return false;let q=pendingCosts.get(r);if(q?.get(d._id)===amount)return true;try{if(!q?.has(d._id)&&storedCost(r,d._id)===amount)return true;}catch{}if(!q){q=new Map();pendingCosts.set(r,q);}q.set(d._id,amount);journal(r,q);flushCosts(r);return true;}
-function noteAssistant(r,key){
- const b=activeBinding;if(!b||b.room!==r||typeof key!=='string')return;
- if(b.seen.has(key))return;
- if(!b.missing.has(key))b.missing.set(key,Date.now());
- while(b.missing.size>128)b.missing.delete(b.missing.keys().next().value);
-}
-function noteReceived(b,d){
- if(validCost(b.room,d)===null)return;
- b.received=true;b.seen.add(d._id);b.missing.delete(d._id);
- while(b.seen.size>256)b.seen.delete(b.seen.values().next().value);
-}
-function shouldRetry(b,now){
- return b.attempts<3&&now-b.lastAttempt>=120000&&(!b.received||[...b.missing.values()].some(t=>now-t>=30000));
-}
-function subscribeCost(binding){
- binding.attempts++;binding.lastAttempt=Date.now();
- try{binding.source.onCharacterMessageGenerated(e=>{try{
-  const d=e?.data??e;
-  
-  const explicit=typeof d?.chatId==='string'&&d.chatId.trim();
-  if(!binding.active||activeBinding!==binding){if(explicit&&d.chatId===binding.room&&validCost(binding.room,d)!==null)recordCost(d.chatId,d);return;}
-  const r=explicit?d.chatId:(binding.room===room()&&binding.room===id&&!binding.reused?binding.room:null);
-  if(r&&r===binding.room&&recordCost(r,d))noteReceived(binding,d);
-  lastBalance=0;queueRefresh();
- }catch{}});}catch{}
-}
-function currentFiber(f){let root=f;while(root?.return)root=root.return;return root?.stateNode?.current===root?.alternate&&f?.alternate?f.alternate:f;}
-let lastHook=0;
-function hook(){if(Date.now()-lastHook<1000)return;lastHook=Date.now();
- const main=D.querySelector('main');if(!main||!id)return;
- const groups=main.querySelectorAll('[data-message-group-id]');
- const nodes=[groups[0],groups[groups.length-1],editor,editor?.parentElement,main,...main.querySelectorAll('form,textarea,[contenteditable=true]')].filter(Boolean);
- const visited=new Set();let found=null;
- function inspect(f){for(let i=0;f&&i<150&&!visited.has(f);i++,f=f.return){visited.add(f);for(const v of [f.memoizedProps?.value]){if(typeof v?.onCharacterMessageGenerated==='function')return v;}}return null;}
- for(const node of nodes){try{const k=Object.keys(node).find(k=>k.startsWith('__reactFiber$'));const f=node[k];found=inspect(currentFiber(f));if(found)break;}catch{}}
- if(!found){const walker=D.createTreeWalker(main,1);for(let i=0;i<350;i++){const n=walker.nextNode();if(!n)break;try{const k=Object.keys(n).find(k=>k.startsWith('__reactFiber$'));const f=n[k];found=inspect(currentFiber(f));if(found)break;}catch{}}}
- if(!found)return;
- let binding=subscriptions.get(found);
- if(binding){
-  if(activeBinding!==binding){detachSession();binding.active=true;if(binding.room!==id){binding.reused=true;binding.received=false;binding.seen.clear();binding.missing.clear();}binding.room=id;activeBinding=binding;session=found;}
-  // Bounded recovery: never call an undocumented unsubscribe or retry indefinitely.
-  if(shouldRetry(binding,Date.now())){subscribeCost(binding);}
-  return;
- }
- detachSession();
- binding={source:found,room:id,active:true,reused:false,received:false,attempts:0,lastAttempt:0,seen:new Set(),missing:new Map()};
- subscriptions.set(found,binding);activeBinding=binding;session=found;
- subscribeCost(binding);
- for(const name of ['onUserMessageCreated','onGenerationError']){try{if(typeof found[name]==='function')found[name](()=>{if(binding.active){lastBalance=0;queueRefresh();}});}catch{}}
- activeBinding=binding;session=found;
-}
-
-function restoreModel(){if(model){model.removeAttribute('data-csm-native');model=null;}modelSignature='';}
-function modelSync(){const candidates=[...D.querySelectorAll('main button[aria-haspopup="dialog"],main button[aria-haspopup="menu"]')];const b=candidates.find(x=>x.getClientRects().length&&!x.closest('[data-message-group-id], [role="dialog"],#csm-bar')&&x.querySelector('img[src*="/model-icon/"],img[srcset*="/model-icon/"]'));const proxy=bar.querySelector('#csm-model');if(!b){restoreModel();proxy.hidden=true;return;}if(model!==b){restoreModel();model=b;}const img=b.querySelector('img[src*="/model-icon/"],img[srcset*="/model-icon/"]');const score=[...b.querySelectorAll('span,div,p')].filter(x=>!x.children.length&&/^\d{1,3}$/.test(x.textContent.trim())).pop();const sig=img.getAttribute('src')+'|'+img.getAttribute('srcset')+'|'+(score?.textContent||'')+'|'+(score?getComputedStyle(score).color:'');if(sig!==modelSignature){modelSignature=sig;proxy.replaceChildren();const copy=img.cloneNode(false);copy.removeAttribute('class');copy.removeAttribute('style');proxy.append(copy);if(score){const s=D.createElement('span');s.textContent=score.textContent.trim();s.style.color=getComputedStyle(score).color;s.style.fontWeight='600';proxy.append(s);}}proxy.hidden=false;if(!b.hasAttribute('data-csm-native'))b.setAttribute('data-csm-native','');}
-let lastOwnHeight=null;function resize(){if(!editor||editor.tagName!=='TEXTAREA')return;if(lastOwnHeight!==null&&editor.style.height!==lastOwnHeight)return;editor.style.height='auto';editor.style.height=Math.min(Math.max(editor.scrollHeight,90),Math.min(innerHeight*.4,300))+'px';lastOwnHeight=editor.style.height;}
-let originalHeight='';function cleanup(){restoreModel();if(editor){editor.removeEventListener('input',resize);editor.removeAttribute('data-csm-editor');if(editor.tagName==='TEXTAREA'&&editor.style.height===lastOwnHeight)editor.style.height=originalHeight;lastOwnHeight=null;}bar?.remove();bar=null;editor=null;shell=null;}
-function scan(){const r=room();if(r!==id){controller?.abort();lastHook=0;detachSession();cleanup();id=r;turns=null;balance=null;lastBalance=0;if(r){recover(r);queueRefresh(300);}}if(!id)return;try{hook();}catch(e){console.warn('[Pocket HUD] event',e);}const e=[...D.querySelectorAll('main .__chat_input_textarea,main textarea[placeholder*="메시지"],main [contenteditable="true"].ProseMirror,main [contenteditable="true"].tiptap')].filter(x=>!x.closest('[role="dialog"],[data-message-group-id]')&&x.getClientRects().length).pop();if(!e){if(editor&&!editor.isConnected)cleanup();return;}const s=e.closest('form')||e.closest('div.flex.flex-col.rounded-lg.border,div.rounded-lg.border.bg-background')||e.parentElement;if(e!==editor||s!==shell||!bar?.isConnected){cleanup();editor=e;shell=s;originalHeight=e.style.height;e.setAttribute('data-csm-editor','');e.addEventListener('input',resize);resize();bar=D.createElement('div');bar.id='csm-bar';bar.innerHTML=`<button type="button" id="csm-model" aria-label="채팅 모델 선택" hidden></button><span class="csm-part">${icon('clock')}<span data-value></span></span><span class="csm-sep">|</span><span class="csm-part" data-cost>${icon('cookie')}<span data-value></span></span><span class="csm-sep">|</span><span class="csm-part">${icon('cookie')}<span data-value></span></span>`;shell.prepend(bar);bar.querySelector('#csm-model').addEventListener('click',()=>model?.click());bar.addEventListener('click',ev=>{if(!ev.target.closest('button')){lastBalance=0;queueRefresh(0);}});paint();}try{modelSync();}catch{restoreModel();const proxy=bar?.querySelector('#csm-model');if(proxy)proxy.hidden=true;}const groups=D.querySelectorAll("main [data-message-group-id]");const sig=id+":"+groups.length+":"+(groups[groups.length-1]?.getAttribute("data-message-group-id")||"");if(sig!==lastGroupSignature){lastGroupSignature=sig;lastBalance=0;queueRefresh();}}
-let lastGroupSignature=null;const observedIds=new Map();
-function schedule(){if(timer)return;timer=setTimeout(()=>{timer=0;try{scan();}catch(e){console.warn('[Pocket HUD]',e);}},180);}
-const observer=new MutationObserver(records=>{if(records.some(m=>!m.target.closest?.('#csm-bar')&&!m.target.closest?.('[data-message-group-id] .wrtn-markdown')))schedule();});observer.observe(D.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['src','srcset']});
-setInterval(()=>{if(!D.hidden)schedule();},1500);setInterval(()=>{if(!D.hidden&&id&&!busy){invalidateLedger(id);queueRefresh(0);}for(const r of pendingCosts.keys())flushCosts(r);},60000);D.addEventListener('visibilitychange',()=>{if(!D.hidden){ledgerCache.clear();lastHook=0;schedule();lastBalance=0;queueRefresh();}});W.addEventListener('popstate',schedule);W.addEventListener('storage',e=>{if(e.key===null){ledgerCache.clear();paint();return;}for(const r of ledgerCache.keys())if(e.key===prefix+r||e.key.startsWith(eventRoom(r)))invalidateLedger(r);if(id&&(e.key===prefix+id||e.key.startsWith(eventRoom(id))))paint();});try{const keys=Array.from({length:sessionStorage.length},(_,i)=>sessionStorage.key(i));for(const k of keys)if(k?.startsWith(journalPrefix))recover(k.slice(journalPrefix.length));}catch{}schedule();
-// Test build: update notification disabled.
+      }
+    }
+    const toggle=action('직접 선택',()=>{exact=!exact;redraw();});
+    header.append(title,toggle,action('취소',()=>back()));
+    footer.append(reset,save);
+    root.replaceChildren(header,hint,area,feedback,footer);
+    choose(choice);redraw();
+  }
+  function panel(note='') {
+    sync(); if(!rid) return;
+    show('panel'); readLines();
+    $('note').textContent=note;
+    const root=$('marks'); root.replaceChildren();
+    try {
+      const items=load();
+      if (!items.length) root.textContent='아직 저장한 대화가 없어요.';
+      for (const mark of items) {
+        const card=document.createElement('article'), when=document.createElement('small');
+        when.textContent=new Date(mark.at).toLocaleString('ko-KR')+' 저장';
+        const body=document.createElement('p'), row=document.createElement('div');
+        row.className='row';
+        const meta=document.createElement('div'); meta.className='row meta';
+        const quote=action('대표 문장 지정',()=>editQuote(mark,card,quote));
+        quote.className='quote'; meta.append(when,quote);
+        let full=false;
+        const view=action('저장본',()=>{
+          full=!full; renderBody(body,mark,full); view.textContent=full?'접기':'저장본';
+          const box=$('box'), delta=meta.getBoundingClientRect().top-box.getBoundingClientRect().top;
+          if(delta<0 || delta>box.clientHeight*0.45) box.scrollTop+=delta-10;
+        });
+        card.refresh=()=>{
+          full=false; view.textContent='저장본';
+          quote.textContent=quoteRange(mark)?'대표 문장 변경':'대표 문장 지정';
+          renderBody(body,mark,false);
+        };
+        card.refresh();
+        row.append(action('이 턴으로 가기',()=>jump(mark)),view,action('삭제',()=>{
+          if (!confirm('이 북마크만 삭제할까요? 채팅 원문은 그대로 남아요.')) return;
+          sync(); if (rid!==mark.room) return;
+          try { persist(load().filter(m=>m.uid!==mark.uid)); panel('북마크를 삭제했어요.'); }
+          catch { panel('저장 공간을 확인해 주세요. 삭제하지 못했어요.'); }
+        }));
+        card.append(meta,body,row); root.append(card);
+      }
+    } catch { root.textContent='북마크를 읽을 수 없어요. 브라우저의 사이트 저장 권한을 확인해 주세요.'; }
+    $('box').scrollTop=0;
+  }
+  function capture(e) {
+    if (mode!=='pick'||e.composedPath().includes(host)) return;
+    sync(); if(mode!=='pick') return;
+    const g=e.target.closest?.(G);
+    if(!g) {
+      $('msg').textContent='메시지를 찾지 못했어요. 대화 본문 안의 글자를 눌러 주세요.';
+      return;
+    }
+    if(e.target.closest('button,a,input,textarea,select,[role="button"],[contenteditable="true"]')) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    const info=readGroup(g);
+    if(!info) { $('msg').textContent='본문을 읽지 못했어요. 답변이 끝난 뒤 글자를 눌러 주세요.'; return; }
+    try {
+      const items=load();
+      if(items.some(m=>['exact','text'].includes(compareMark(m,info)))) return panel('이미 저장한 답변이에요.');
+      const at=Date.now();
+      items.unshift({...info,room:rid,at,uid:at+'-'+Math.random().toString(36).slice(2)});
+      persist(items);
+      panel('저장했어요 · '+(info.mid?'메시지 ID와 본문 확인':'그룹과 본문으로 확인'));
+    } catch { panel('저장하지 못했어요. 브라우저의 저장 권한과 남은 공간을 확인해 주세요.'); }
+  }
+  function flash(g) {
+    clearFlash();
+    const old=g.style.getPropertyValue('box-shadow'), priority=g.style.getPropertyPriority('box-shadow');
+    g.style.setProperty('box-shadow','inset 0 0 0 3px #9871d6, inset 0 0 0 200vmax #a57ae52b','important');
+    const value=g.style.getPropertyValue('box-shadow');
+    const done=setTimeout(()=>clearFlash(),2600);
+    clearFlash=()=>{
+      clearTimeout(done);
+      if(g.style.getPropertyValue('box-shadow')===value) g.style.setProperty('box-shadow',old,priority);
+      clearFlash=()=>{};
+    };
+  }
+  function valid(t) { return task===t && room()===t.room && !document.hidden; }
+  function finish(t,msg) {
+    if(task!==t) return;
+    task=null; sync();
+    if(t.room!==rid) return;
+    const elapsed=((performance.now()-t.started)/1000).toFixed(1)+'초';
+    // Keep only a content-free summary on screen until the room changes or reloads.
+    const report=elapsed+' · '+msg;
+    $('lastMove').textContent='최근 탐색 · '+report;
+    $('lastMove').hidden=false;
+    show('notice',report);
+  }
+  function find(groups,mark) {
+    const matches=groups.filter(g=>groupId(g)===mark.gid);
+    return matches.find(g=>g.getClientRects().length) || matches[0];
+  }
+  async function land(t,mark,node) {
+    let result, steady=0, pos=-1;
+    for(let i=0;i<12 && valid(t);i++) {
+      const g=node.isConnected && groupId(node)===mark.gid ? node : find(list(),mark);
+      if (!g) return finish(t,'대화가 다시 그려졌어요. 한 번 더 시도해 주세요.');
+      if(g.hasAttribute('data-cpb-fold')) return finish(t,'다른 유틸에서 이 턴을 접었어요. 대화를 펼친 뒤 다시 시도해 주세요.');
+      const sc=scroller(g), {top,bottom}=bounds(sc);
+      const y=top+Math.min(120,Math.max(20,(bottom-top)*0.23));
+      const before=g.getBoundingClientRect();
+      if (before.height && Math.abs(before.top-y)>3) sc.scrollTop+=before.top-y;
+      await sleep(150);
+      if(!valid(t)) return;
+      if (!g.isConnected || groupId(g)!==mark.gid) {steady=0;continue;}
+      result=compareMark(mark,readGroup(g));
+      const r=g.getBoundingClientRect(), view=bounds(sc);
+      const visible=r.bottom>view.top+8 && r.top<view.bottom-8 && r.height>0;
+      if(visible && (result==='exact'||result==='text')) {
+        steady=Math.abs(r.top-pos)<4?steady+1:1; pos=r.top;
+        if(steady>=3) {
+          flash(g);
+          return finish(t,result==='exact'?'도착했어요 · 메시지 ID와 본문 일치':'그룹과 본문 일치 · 개별 ID 미확인');
+        }
+      } else steady=0;
+    }
+    if (!valid(t)) return;
+    if(result==='variant'||result==='changed') return finish(t,'같은 턴에 다른 답변이 보여요. 답변 비교나 저장본을 확인해 주세요.');
+    finish(t,'턴은 찾았지만 화면에서 본문을 확인하지 못했어요.');
+  }
+  async function jump(mark) {
+    sync(); if(!rid || mark.room!==rid || task) return;
+    const t={room:rid,started:performance.now()}; task=t; clearFlash();
+    show('jump','저장한 턴 찾는 중…');
+    const start=Date.now();
+    let stamp='', changed=start, retry=0, rounds=0;
+    try {
+      while(valid(t)) {
+        const groups=list(), hit=find(groups,mark);
+        if (hit) { await land(t,mark,hit); return; }
+        const now=Date.now();
+        if(now-start>120000 || rounds>=120) return finish(t,'잠시 멈췄어요. 다시 누르면 불러온 위치부터 찾아요.');
+        if(!groups.length) {
+          if(now-start>6500) return finish(t,'채팅 본문을 찾지 못했어요. 방이 열린 뒤 다시 눌러 주세요.');
+          await sleep(300); continue;
+        }
+        const sc=scroller(groups[0]);
+        const sig=[groups.length,groupId(groups[0]),groupId(groups[groups.length-1])].join('|');
+        if(stamp!==sig) {
+          stamp=sig; changed=now; retry=0; rounds++;
+          $('msg').textContent='이전 대화 찾는 중 · 현재 '+groups.length+'개';
+          edge(sc,true);
+        } else if(now-changed>8500) {
+          return finish(t,'이전 대화가 더 로딩되지 않아요. 조금 내렸다가 다시 시도해 주세요. 저장본은 남아 있어요.');
+        } else if(retry<3 && now-changed>1400+retry*2300) {
+          retry++;
+          edge(sc,true,Math.min(640,Math.floor(sc.clientHeight*0.85)));
+          await sleep(240);
+          if(valid(t) && sc.isConnected && !find(list(),mark)) edge(sc,true);
+        }
+        await sleep(380);
+      }
+    } catch { finish(t,'탐색을 멈췄어요. 새로고침 후 다시 시도해 주세요.'); }
+    finally { if(task===t) {task=null;sync();show('idle');} }
+  }
+  function cancel() {
+    task=null; show('idle');
+  }
+  $('open').onclick=()=>panel();
+  $('close').onclick=$('cancel').onclick=cancel;
+  $('pick').onclick=()=>{sync();
+    if(!rid) return;
+    if(!list().length) return panel('이 방의 메시지 목록을 찾지 못했어요. 대화가 표시된 뒤 다시 눌러 주세요.');
+    show('pick','저장할 답변의 본문을 눌러 주세요.');};
+  $('latest').onclick=()=>{
+    sync(); const g=list()[0];
+    if(rid && g) {clearFlash(); edge(scroller(g),false);cancel();}
+    else if(rid) panel('채팅 본문이 보일 때 다시 눌러 주세요.');
+  };
+  window.addEventListener('click',capture,true);
+  window.addEventListener('keydown',e=>{if(e.key==='Escape' && mode!=='idle') cancel();},true);
+  window.addEventListener('popstate',sync);
+  window.addEventListener('pagehide',cancel);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden && task) cancel();});
+  window.addEventListener('storage',e=>{if(e.key===linesKey) readLines(); if(mode==='panel' && e.key===key(rid)) panel();});
+  setInterval(sync,450);
+  show('idle');
 })();
