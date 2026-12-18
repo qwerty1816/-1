@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         포켓 아카이브 · 턴 이동 테스트
 // @namespace    local.crack.pocket-archive
-// @version      0.1.2
+// @version      0.1.3
 // @updateURL    https://raw.githubusercontent.com/qwerty1816/-1/main/pocket-archive-test.user.js
 // @downloadURL  https://raw.githubusercontent.com/qwerty1816/-1/main/pocket-archive-test.user.js
 // @description  현재 방에서 대화를 저장하고 이전 로그를 불러와 원래 답변으로 이동합니다. 이 브라우저에만 저장됩니다.
@@ -185,7 +185,7 @@
   function sync() {
     const id=room();
     if (id===rid) return;
-    rid=id; task=null; clearFlash();
+    rid=id; task=null; head=null; clearFlash();
     $('lastMove').hidden=true; $('lastMove').textContent='';
     $('marks').replaceChildren(); $('note').textContent='';
     show('idle');
@@ -435,7 +435,7 @@
     if(t.room!==rid) return;
     const elapsed=((performance.now()-t.started)/1000).toFixed(1)+'초';
     // Keep only a content-free summary on screen until the room changes or reloads.
-    const report=elapsed+' · '+msg;
+    const report=elapsed+' · '+t.route+' · 목록 '+t.count+'개 · '+msg;
     $('lastMove').textContent='최근 탐색 · '+report;
     $('lastMove').hidden=false;
     show('notice',report);
@@ -446,7 +446,7 @@
   }
   async function land(t,mark,node) {
     let result, steady=0, pos=-1;
-    for(let i=0;i<12 && valid(t);i++) {
+    for(let i=0;i<18 && valid(t);i++) {
       const g=node.isConnected && groupId(node)===mark.gid ? node : find(list(),mark);
       if (!g) return finish(t,'대화가 다시 그려졌어요. 한 번 더 시도해 주세요.');
       if(g.hasAttribute('data-cpb-fold')) return finish(t,'다른 유틸에서 이 턴을 접었어요. 대화를 펼친 뒤 다시 시도해 주세요.');
@@ -462,7 +462,7 @@
       const visible=r.bottom>view.top+8 && r.top<view.bottom-8 && r.height>0;
       if(visible && (result==='exact'||result==='text')) {
         steady=Math.abs(r.top-pos)<4?steady+1:1; pos=r.top;
-        if(steady>=3) {
+        if(steady>=5) {
           flash(g);
           return finish(t,result==='exact'?'도착했어요 · 메시지 ID와 본문 일치':'그룹과 본문 일치 · 개별 ID 미확인');
         }
@@ -472,42 +472,232 @@
     if(result==='variant'||result==='changed') return finish(t,'같은 턴에 다른 답변이 보여요. 답변 비교나 저장본을 확인해 주세요.');
     finish(t,'턴은 찾았지만 화면에서 본문을 확인하지 못했어요.');
   }
+  // Only use the chat's own directional controls. Do not manipulate its cache,
+  // answer selector, composer, history requests or "send" controls.
+  const navIcons={up:'m12 6.87 8.09 8.08',down:'M20.09 8.3 12 16.4'};
+  const navNames={
+    up:/^(?:맨 위(?:로)?|첫 (?:메시지|대화)(?:로)?|처음으로|scroll to top)$/i,
+    down:/^(?:맨 아래(?:로)?|최신 (?:메시지|대화)(?:로)?|마지막 메시지로|scroll to bottom)$/i
+  };
+  function matchesNav(button,dir) {
+    if (!button?.isConnected || button.disabled || button.form || !button.closest('main') ||
+        button.closest('[data-message-group-id],form,aside,[role="dialog"],[role="menu"],[aria-disabled="true"],[hidden],[inert]')) return false;
+    const name=clean(button.getAttribute('aria-label')||button.title);
+    const icon=button.querySelector('svg path')?.getAttribute('d')?.replace(/\s+/g,' ').trim()||'';
+    if (!navNames[dir].test(name) && !icon.startsWith(navIcons[dir])) return false;
+    if (/전송|답변|삭제|보내기|send|delete|regenerate/i.test(name+' '+button.textContent)) return false;
+    const r=button.getBoundingClientRect(), style=getComputedStyle(button);
+    return r.width>0 && r.height>0 && style.visibility==='visible' && style.pointerEvents!=='none';
+  }
+  function control(dir) {
+    const buttons=[...document.querySelectorAll('main button:not([data-message-group-id] button)')].filter(b=>matchesNav(b,dir));
+    return buttons.length===1?buttons[0]:null;
+  }
+  // Oldest to newest, including when the list is a reversed flex column.
+  function ordered(groups) {
+    if (groups.length<2) return groups;
+    const a=groups[0], b=groups[groups.length-1];
+    const reversed=getComputedStyle(a.parentElement).flexDirection==='column-reverse';
+    return reversed || (a.getClientRects().length && b.getClientRects().length &&
+      a.getBoundingClientRect().top>b.getBoundingClientRect().top) ? groups.slice().reverse():groups;
+  }
+  let head=null;
+  function rememberHead(groups) {
+    if(!groups.length) return;
+    // Some builds keep both segments in the same list. Others replace the
+    // recent segment with the beginning. Remember the boundary before ^.
+    head={room:rid,join:groupId(groups[0]),tail:groupId(groups[groups.length-1]),since:performance.now()};
+  }
+  window.addEventListener('click',e=>{
+    if(!e.isTrusted || !room() || e.composedPath().includes(host)) return;
+    const b=e.target.closest?.('button');
+    if(!b) return;
+    sync();
+    if(matchesNav(b,'up') && !head) rememberHead(ordered(list()));
+    else if(matchesNav(b,'down')) head=null;
+  },true);
+  function seam(groups) {
+    if(!head || head.room!==rid) return null;
+    const at=groups.findIndex(g=>groupId(g)===head.join);
+    if(at===0) return null;
+    return {boundary:at<0?null:groups[at],front:groups[at<0?groups.length-1:at-1]};
+  }
+  function moveFront(sc,split,nudge=0) {
+    const node=split.boundary;
+    if(!node?.getClientRects().length) {
+      edge(sc,true,sc.scrollHeight-sc.clientHeight-nudge);
+      return;
+    }
+    // Show the junction between the oldest page and the recent segment.
+    const view=bounds(sc);
+    sc.scrollTop+=node.getBoundingClientRect().top-(view.bottom-Math.min(sc.clientHeight*0.24,150)+nudge);
+  }
+  function navTask(route) {
+    clearFlash();
+    const t={room:rid,started:performance.now(),route,count:0,steps:0};
+    task=t;return t;
+  }
+  async function revealButton(t,dir,sc) {
+    let btn=control(dir);
+    if(btn) return btn;
+    if(sc.scrollHeight-sc.clientHeight<160) return null;
+    // The native arrows may appear only after leaving the edge.
+    const span=sc.scrollHeight-sc.clientHeight;
+    const offset=Math.min(span*0.5,Math.max(900,sc.clientHeight*1.6));
+    const rev=getComputedStyle(sc).flexDirection==='column-reverse';
+    const y=rev ? span+sc.scrollTop : sc.scrollTop;
+    if(y<offset || y>span-offset) edge(sc,true,y<offset?offset:span-offset);
+    for(let i=0;i<5 && valid(t);i++) {
+      await sleep(140);
+      if(!valid(t)) return null;
+      btn=control(dir);
+      if(btn) return btn;
+    }
+    return null;
+  }
+  async function startFromTop(t,mark,sc) {
+    const b=await revealButton(t,'up',sc);
+    if(!valid(t)||!b||!matchesNav(b,'up')) return false;
+    const groups=ordered(list());
+    if(!groups.length||find(groups,mark)) return false;
+    rememberHead(groups);
+    t.route='처음 이동'; $('msg').textContent='처음 대화를 여는 중…';
+    b.click();
+    // Give the native view time to change and finish smooth scrolling.
+    for(let i=0;i<24 && valid(t);i++) {
+      await sleep(180);
+      if(!valid(t)) return false;
+      const now=ordered(list());
+      if(find(now,mark)) return true;
+      if(now.length && seam(now)) {await sleep(320);return true;}
+    }
+    if(valid(t)) {head=null;t.route='위로 탐색';}
+    return false;
+  }
+  async function unFold(t,mark,g) {
+    if(!g.matches('[data-cpb-fold],[data-cmu-fold]')) return g;
+    const sc=scroller(g);
+    $('msg').textContent='접힌 대화가 펼쳐지길 기다리는 중…';
+    edge(sc,true);
+    for(let i=0;i<10 && valid(t);i++){
+      await sleep(180); if(!valid(t)) return null;
+      const hit=find(list(),mark);
+      if(hit && !hit.matches('[data-cpb-fold],[data-cmu-fold]')) return hit;
+    }
+    return null;
+  }
   async function jump(mark) {
     sync(); if(!rid || mark.room!==rid || task) return;
-    const t={room:rid,started:performance.now()}; task=t; clearFlash();
+    const t=navTask('현재 목록');
     show('jump','저장한 턴 찾는 중…');
-    const start=Date.now();
-    let stamp='', changed=start, retry=0, rounds=0;
+    let stamp='',changed=t.started,retry=0,tried=false,firstCount=0,emptySince=0;
     try {
       while(valid(t)) {
-        const groups=list(), hit=find(groups,mark);
-        if (hit) { await land(t,mark,hit); return; }
-        const now=Date.now();
-        if(now-start>120000 || rounds>=120) return finish(t,'잠시 멈췄어요. 다시 누르면 불러온 위치부터 찾아요.');
+        const groups=ordered(list()), now=performance.now();
+        t.count=groups.length;
+        const hit=find(groups,mark);
+        if(hit) {
+          const target=await unFold(t,mark,hit);
+          if(!valid(t)) return;
+          if(!target) return finish(t,'다른 확프에서 대화를 접어 두었어요. 펼친 뒤 다시 시도해 주세요.');
+          await land(t,mark,target);return;
+        }
+        if(now-t.started>180000 || t.steps>=180) return finish(t,'탐색 한도에 도달했어요. 다시 누르면 이어서 찾아요.');
         if(!groups.length) {
-          if(now-start>6500) return finish(t,'채팅 본문을 찾지 못했어요. 방이 열린 뒤 다시 눌러 주세요.');
-          await sleep(300); continue;
+          emptySince ||= now;
+          if(now-emptySince>7500) return finish(t,'채팅 목록을 읽지 못했어요. 방이 열린 뒤 다시 눌러 주세요.');
+          await sleep(300);continue;
         }
+        emptySince=0;
         const sc=scroller(groups[0]);
-        const sig=[groups.length,groupId(groups[0]),groupId(groups[groups.length-1])].join('|');
-        if(stamp!==sig) {
-          stamp=sig; changed=now; retry=0; rounds++;
-          $('msg').textContent='이전 대화 찾는 중 · 현재 '+groups.length+'개';
-          edge(sc,true);
-        } else if(now-changed>8500) {
-          return finish(t,'이전 대화가 더 로딩되지 않아요. 조금 내렸다가 다시 시도해 주세요. 저장본은 남아 있어요.');
-        } else if(retry<3 && now-changed>1400+retry*2300) {
-          retry++;
-          edge(sc,true,Math.min(640,Math.floor(sc.clientHeight*0.85)));
-          await sleep(240);
-          if(valid(t) && sc.isConnected && !find(list(),mark)) edge(sc,true);
+        if(!firstCount) firstCount=groups.length;
+        const split=seam(groups);
+        if(head && !split && now-head.since>6000) head=null;
+        const sig=[groups.length,groupId(groups[0]),groupId(groups[groups.length-1]),split&&groupId(split.front)].join('|');
+        const fresh=sig!==stamp;
+        if(fresh) {stamp=sig; changed=now; retry=0; t.steps++;}
+        const still=now-changed;
+        // Check the nearby pages first (e.g. 1163 in a room at 1183).
+        // For distant bookmarks try the opposite end once, or when paging stalls.
+        if(!tried && !head && (groups.length-firstCount>=60 || t.steps>=5 || still>3500)) {
+          tried=true;
+          const opened=await startFromTop(t,mark,sc);
+          if(!valid(t))return;
+          if(opened) {stamp='';continue;}
+          if(find(list(),mark)) continue;
+          stamp='';continue;
         }
-        await sleep(380);
+        t.route=split?'처음부터':'위로 탐색';
+        if(fresh || retry) $('msg').textContent=t.route+' · 목록 '+groups.length+'개 · '+Math.floor((now-t.started)/1000)+'초';
+        if(fresh) {
+          if(split) moveFront(sc,split); else edge(sc,true);
+        } else if(still>16000) {
+          return finish(t,'16초 동안 대화가 더 로딩되지 않았어요. 저장본은 남아 있어요.');
+        } else if(retry<4 && still>[1500,4000,7800,12000][retry]) {
+          const distance=Math.min(sc.clientHeight*(1.2+retry*0.45),sc.scrollHeight*0.48);
+          retry++;
+          if(split) moveFront(sc,split,distance); else edge(sc,true,distance);
+          await sleep(310);
+          if(!valid(t)) return;
+          if(sc.isConnected && !find(list(),mark)) {
+            if(split) moveFront(sc,split); else edge(sc,true);
+          }
+        }
+        await sleep(390);
       }
-    } catch { finish(t,'탐색을 멈췄어요. 새로고침 후 다시 시도해 주세요.'); }
+    } catch { finish(t,'탐색 중 화면이 바뀌었어요. 다시 시도해 주세요.'); }
     finally { if(task===t) {task=null;sync();show('idle');} }
   }
+  async function latest() {
+    sync();if(!rid || task) return;
+    const initial=ordered(list());
+    if(!initial.length) return panel('채팅 본문이 보일 때 다시 눌러 주세요.');
+    const t=navTask('최신 복귀');
+    show('jump','최신 대화로 이동 중…');
+    try {
+      const sc=scroller(initial[initial.length-1]);
+      const button=await revealButton(t,'down',sc);
+      if(!valid(t)) return;
+      const used=!!button && matchesNav(button,'down');
+      const knownTail=head?.tail;
+      if(used) {button.click();await sleep(550);}
+      let lastId='',stable=0,changes=0,lastHeight=0;
+      while(valid(t) && performance.now()-t.started<12000) {
+        const groups=ordered(list()), end=groups[groups.length-1];
+        if(!end) {await sleep(240);continue;}
+        t.count=groups.length;
+        const parent=scroller(end), id=groupId(end);
+        if(lastId && id!==lastId) changes++;
+        edge(parent,false);
+        await sleep(260);
+        if(!valid(t))return;
+        const height=parent.scrollHeight;
+        const dist=getComputedStyle(parent).flexDirection==='column-reverse' ?
+          Math.abs(parent.scrollTop):Math.abs(height-parent.clientHeight-parent.scrollTop);
+        if(id===lastId && lastHeight===height && dist<5 && end.isConnected && end.getClientRects().length) stable++;
+        else stable=0;
+        lastId=id;lastHeight=height;
+        if(stable>=4) {
+          const check=ordered(list());
+          if(!check.length || groupId(check[check.length-1])!==id) {stable=0;continue;}
+          if(knownTail && !check.some(g=>groupId(g)===knownTail)) {
+            if(!changes && performance.now()-t.started>5200) break;
+            continue;
+          }
+          head=null;
+          return finish(t,used?'크랙 아래 버튼으로 이동했어요.':'불러온 대화의 끝에 도착했어요. 최신 여부는 확인해 주세요.');
+        }
+        if(changes>=12)break;
+      }
+      if(valid(t))finish(t,'최신 대화를 확인하지 못했어요. 크랙의 아래 화살표를 직접 눌러 주세요.');
+    } catch { finish(t,'최신 이동이 멈췄어요. 크랙의 아래 화살표를 직접 눌러 주세요.'); }
+    finally { if(task===t){task=null;sync();show('idle');} }
+  }
   function cancel() {
+    if(task && rid===room()) {
+      $('lastMove').textContent='최근 탐색 · '+((performance.now()-task.started)/1000).toFixed(1)+'초 · '+task.route+' · 목록 '+task.count+'개 · 취소';
+      $('lastMove').hidden=false;
+    }
     task=null; show('idle');
   }
   $('open').onclick=()=>panel();
@@ -516,11 +706,7 @@
     if(!rid) return;
     if(!list().length) return panel('이 방의 메시지 목록을 찾지 못했어요. 대화가 표시된 뒤 다시 눌러 주세요.');
     show('pick','저장할 답변의 본문을 눌러 주세요.');};
-  $('latest').onclick=()=>{
-    sync(); const g=list()[0];
-    if(rid && g) {clearFlash(); edge(scroller(g),false);cancel();}
-    else if(rid) panel('채팅 본문이 보일 때 다시 눌러 주세요.');
-  };
+  $('latest').onclick=latest;
   window.addEventListener('click',capture,true);
   window.addEventListener('keydown',e=>{if(e.key==='Escape' && mode!=='idle') cancel();},true);
   window.addEventListener('popstate',sync);
